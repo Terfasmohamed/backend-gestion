@@ -107,7 +107,7 @@ async function calculateTypeDetails(typeName) {
       }
     });
     
-    const resteAPayer = totalReste; // Reste à payer = reste sur les bons
+    const resteAPayer = totalReste;
     
     // 2. Calculer le total des employés avec ce type
     const employeesResponse = await googleSheets.spreadsheets.values.get({
@@ -774,43 +774,46 @@ app.post('/api/employees', async (req, res) => {
   }
 });
 
-// Endpoint pour ajouter au net à payer
+// ========== NET À PAYER (NOUVEAU) ==========
+
+// Endpoint pour ajouter au net à payer avec remarque
 app.post('/api/employees/:employeeId/net-a-payer', async (req, res) => {
   try {
     const { employeeId } = req.params;
-    const { montant } = req.body;
-    
+    const { montant, remarque } = req.body;
     console.log(`📤 POST /api/employees/${employeeId}/net-a-payer`, req.body);
-    
+
     if (!montant) {
       return res.status(400).json({ error: 'Le montant est requis' });
     }
-    
+
     const googleSheets = await getSheetsClient();
-    
+
     // Récupérer l'employé
     const employeesResponse = await googleSheets.spreadsheets.values.get({
       spreadsheetId,
       range: 'EMPLOYES!A2:E',
     });
-    
     const employeesRows = employeesResponse.data.values || [];
+    
     let rowIndex = -1;
     let currentNetAPayer = 0;
     let employeeType = '';
+    let employeeName = '';
     
     employeesRows.forEach((row, index) => {
       if (row[0] === employeeId) {
         rowIndex = index + 2;
+        employeeName = row[1] || '';
         currentNetAPayer = parseFloat(String(row[4] || '0').replace(/\s/g, '').replace(',', '.')) || 0;
         employeeType = row[3] || '';
       }
     });
-    
+
     if (rowIndex === -1) {
       return res.status(404).json({ error: 'Employé non trouvé' });
     }
-    
+
     // Ajouter le montant au net à payer actuel
     const newNetAPayer = currentNetAPayer + parseFloat(montant);
     
@@ -818,25 +821,101 @@ app.post('/api/employees/:employeeId/net-a-payer', async (req, res) => {
       spreadsheetId,
       range: `EMPLOYES!E${rowIndex}`,
       valueInputOption: 'USER_ENTERED',
-      resource: { values: [[newNetAPayer]] },
+      resource: {
+        values: [[newNetAPayer]]
+      },
     });
-    
-    console.log(`✅ Net à payer mis à jour: ${currentNetAPayer} + ${montant} = ${newNetAPayer} DA`);
-    
+
+    // Vérifier si la feuille NET_A_PAYER_HISTORIQUE existe, sinon la créer
+    try {
+      await googleSheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: 'NET_A_PAYER_HISTORIQUE!A1:E1',
+      });
+    } catch (err) {
+      console.log('⚠️ Création de NET_A_PAYER_HISTORIQUE');
+      await googleSheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: 'NET_A_PAYER_HISTORIQUE!A1:E1',
+        valueInputOption: 'USER_ENTERED',
+        resource: {
+          values: [['Date', 'ID Employé', 'Nom Employé', 'Montant', 'Remarque']]
+        },
+      });
+    }
+
+    // Ajouter l'entrée dans l'historique
+    const currentDate = new Date().toISOString().split('T')[0];
+    await googleSheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: 'NET_A_PAYER_HISTORIQUE!A2:E',
+      valueInputOption: 'USER_ENTERED',
+      resource: {
+        values: [[
+          currentDate,
+          employeeId,
+          employeeName,
+          parseFloat(montant),
+          remarque || ''
+        ]]
+      },
+    });
+
+    console.log(`✅ Net à payer mis à jour: ${currentNetAPayer} + ${montant} = ${newNetAPayer} DA avec remarque: ${remarque}`);
+
     // Mettre à jour le total du type
     if (employeeType) {
       await updateTypeTotal(employeeType);
     }
-    
+
     res.json({
       success: true,
       message: 'Net à payer mis à jour',
       oldNetAPayer: currentNetAPayer,
       addedAmount: parseFloat(montant),
-      newNetAPayer
+      newNetAPayer,
+      remarque: remarque || ''
     });
+
   } catch (error) {
     console.error('❌ Erreur POST net-a-payer:', error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Endpoint pour récupérer l'historique du net à payer d'un employé
+app.get('/api/employees/:employeeId/net-a-payer-history', async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    console.log(`📥 GET /api/employees/${employeeId}/net-a-payer-history`);
+
+    const googleSheets = await getSheetsClient();
+    
+    try {
+      const response = await googleSheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: 'NET_A_PAYER_HISTORIQUE!A2:E',
+      });
+
+      const rows = response.data.values || [];
+      const history = rows
+        .filter(row => row[1] === employeeId)
+        .map(row => ({
+          date: row[0] || '',
+          montant: parseFloat(String(row[3] || '0').replace(/\s/g, '').replace(',', '.')) || 0,
+          remarque: row[4] || ''
+        }))
+        .sort((a, b) => new Date(b.date) - new Date(a.date));
+
+      console.log(`✅ ${history.length} entrées net à payer trouvées pour ${employeeId}`);
+      res.json(history);
+    } catch (err) {
+      console.log('⚠️ Feuille NET_A_PAYER_HISTORIQUE non trouvée');
+      res.json([]);
+    }
+
+  } catch (error) {
+    console.error('❌ Erreur GET net-a-payer-history:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
@@ -898,52 +977,73 @@ app.get('/api/employees/:employeeId/advances', async (req, res) => {
   }
 });
 
-// Endpoint pour obtenir le détail complet d'un employé
+// Endpoint mis à jour pour obtenir le détail complet d'un employé (avec historique)
 app.get('/api/employees/:employeeId/total-detail', async (req, res) => {
   try {
     const { employeeId } = req.params;
     console.log(`📥 GET /api/employees/${employeeId}/total-detail`);
-    
+
     const googleSheets = await getSheetsClient();
-    
+
     // Récupérer les infos de l'employé
     const employeeResponse = await googleSheets.spreadsheets.values.get({
       spreadsheetId,
       range: 'EMPLOYES!A2:E',
     });
-    
     const employeeRows = employeeResponse.data.values || [];
     const employeeData = employeeRows.find(row => row[0] === employeeId);
-    
+
     if (!employeeData) {
       return res.status(404).json({ error: 'Employé non trouvé' });
     }
-    
+
     const employeeType = employeeData[3] || '';
     const netAPayer = parseFloat(String(employeeData[4] || '0').replace(/\s/g, '').replace(',', '.')) || 0;
-    
+
     // Calculer total des avances
     const totalAvances = await calculateEmployeeAdvancesTotal(employeeId);
-    
+
     // Calculer total des bons du type
     let totalBonsType = 0;
     if (employeeType) {
       totalBonsType = await calculateTypeBonsTotal(employeeType);
     }
-    
+
     const totalFinal = totalAvances + totalBonsType;
     const resteAPayer = netAPayer - totalAvances;
-    
+
+    // Récupérer l'historique du net à payer
+    let netAPayerHistory = [];
+    try {
+      const historyResponse = await googleSheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: 'NET_A_PAYER_HISTORIQUE!A2:E',
+      });
+      const historyRows = historyResponse.data.values || [];
+      netAPayerHistory = historyRows
+        .filter(row => row[1] === employeeId)
+        .map(row => ({
+          date: row[0] || '',
+          montant: parseFloat(String(row[3] || '0').replace(/\s/g, '').replace(',', '.')) || 0,
+          remarque: row[4] || ''
+        }))
+        .sort((a, b) => new Date(b.date) - new Date(a.date));
+    } catch (err) {
+      console.log('⚠️ Historique net à payer non disponible');
+    }
+
     console.log(`✅ Détail employé: Avances=${totalAvances}, Net=${netAPayer}, Reste=${resteAPayer}`);
-    
+
     res.json({
       totalAvances,
       totalBonsType,
       totalFinal,
       netAPayer,
       resteAPayer,
-      type: employeeType
+      type: employeeType,
+      netAPayerHistory
     });
+
   } catch (error) {
     console.error('❌ Erreur GET employee total-detail:', error.message);
     res.status(500).json({ error: error.message });
